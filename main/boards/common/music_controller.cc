@@ -266,6 +266,9 @@ void MusicController::WorkerLoop(const std::string& uri) {
     buf.reserve(16 * 1024);
     bool id3_skipped = false;
     const size_t kHighWater = 64 * 1024;  // stop buffering reads beyond this; decoder drains it
+    // Heap-allocated decode target: a 2304-sample int16_t frame would blow the 1536-byte
+    // stack-frame budget enforced by -Werror=frame-larger-than in this project.
+    std::vector<int16_t> pcm(2304);
 
     ESP_LOGI(TAG, "music playback started: %s", uri.c_str());
 
@@ -310,7 +313,6 @@ void MusicController::WorkerLoop(const std::string& uri) {
         uint8_t* read_ptr = buf.data();
         int bytes_left = static_cast<int>(buf.size());
         bool decoded_any = false;
-        int16_t pcm[2304];
 
         while (!stop_requested_.load() && bytes_left > 0) {
             int sync = MP3FindSyncWord(read_ptr, bytes_left);
@@ -321,7 +323,7 @@ void MusicController::WorkerLoop(const std::string& uri) {
             read_ptr += sync;
             bytes_left -= sync;
 
-            int ret = MP3Decode(decoder_, &read_ptr, &bytes_left, pcm, 0);
+            int ret = MP3Decode(decoder_, &read_ptr, &bytes_left, pcm.data(), 0);
             if (ret != ERR_MP3_NONE) {
                 if (bytes_left > 1) {
                     read_ptr++;
@@ -351,7 +353,7 @@ void MusicController::WorkerLoop(const std::string& uri) {
                 pcm_mono = mono.data();
             } else {
                 mono_samples = info.outputSamps;
-                pcm_mono = pcm;
+                pcm_mono = pcm.data();
             }
 
             // Resample to the codec output rate when it differs, reusing the resampler for the
@@ -372,7 +374,7 @@ void MusicController::WorkerLoop(const std::string& uri) {
                     rc.bits_per_sample = ESP_AUDIO_BIT16;
                     rc.complexity = 2;
                     rc.perf_type = ESP_AE_RATE_CVT_PERF_TYPE_SPEED;
-                    if (esp_ae_rate_cvt_open(&rc, &resampler_) != ESP_AUDIO_ERR_OK ||
+                    if (esp_ae_rate_cvt_open(&rc, &resampler_) != ESP_AE_RATE_CVT_ERR_OK ||
                         resampler_ == nullptr) {
                         ESP_LOGE(TAG, "resampler open failed (%d -> %d)", info.samprate, out_rate);
                         resampler_ = nullptr;
