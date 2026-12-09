@@ -374,8 +374,10 @@ void MusicController::WorkerLoop(const std::string& uri) {
                     rc.bits_per_sample = ESP_AUDIO_BIT16;
                     rc.complexity = 2;
                     rc.perf_type = ESP_AE_RATE_CVT_PERF_TYPE_SPEED;
-                    if (esp_ae_rate_cvt_open(&rc, &resampler_) != ESP_AE_RATE_CVT_ERR_OK ||
-                        resampler_ == nullptr) {
+                    // Match the proven pattern in audio_service.cc: check the handle, not the
+                    // return enum (esp_ae_rate_cvt's success constant is not a stable public name).
+                    esp_ae_rate_cvt_open(&rc, &resampler_);
+                    if (resampler_ == nullptr) {
                         ESP_LOGE(TAG, "resampler open failed (%d -> %d)", info.samprate, out_rate);
                         resampler_ = nullptr;
                     } else {
