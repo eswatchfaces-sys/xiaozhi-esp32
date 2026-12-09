@@ -1,0 +1,46 @@
+name: Build Single Board
+
+on:
+  workflow_dispatch:
+    inputs:
+      board:
+        description: "Board directory under main/boards (e.g. bread-compact-wifi-lcd)"
+        type: string
+        required: true
+        default: bread-compact-wifi-lcd
+      variant:
+        description: "Variant name from that board's config.json builds[].name"
+        type: string
+        required: false
+        default: bread-compact-wifi-lcd
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ inputs.board }}
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build board variant
+        shell: bash
+        env:
+          BOARD: ${{ inputs.board }}
+          VARIANT: ${{ inputs.variant }}
+        run: |
+          source "$IDF_PATH/export.sh"
+          idf.py --version
+          python scripts/build.py "$BOARD" --name "$VARIANT" --zip
+
+      - name: Upload firmware zip (contains merged-binary.bin)
+        uses: actions/upload-artifact@v7
+        with:
+          name: firmware-${{ inputs.board }}-${{ inputs.variant }}
+          path: releases/*.zip
+          if-no-files-found: error
+          compression-level: 0

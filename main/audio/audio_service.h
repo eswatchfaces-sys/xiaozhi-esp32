@@ -143,6 +143,13 @@ public:
     void SetCallbacks(AudioServiceCallbacks& callbacks);
 
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
+    // Push already-decoded, already-mono PCM straight into the playback queue that
+    // AudioOutputTask drains, so music reuses the single speaker path (codec_->OutputData)
+    // instead of a second audio pipeline. `pcm` MUST already be at codec_->output_sample_rate()
+    // (the caller resamples); AudioOutputTask writes it verbatim. Returns false if the queue is
+    // full and `wait` is false, or if the service is stopping.
+    bool PushPcmToPlaybackQueue(std::vector<int16_t>&& pcm, uint32_t media_position_ms = 0,
+                                bool wait = false);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
     void PlaySound(const std::string_view& sound);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);

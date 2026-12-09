@@ -1,0 +1,433 @@
+#include "music_controller.h"
+
+#include <algorithm>
+#include <cstring>
+
+#include <cJSON.h>
+#include <esp_log.h>
+#include <esp_pthread.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+#include "application.h"
+#include "audio_codec.h"
+#include "audio_service.h"
+#include "board.h"
+#include "http.h"
+#include "settings.h"
+
+static const char* TAG = "MusicController";
+
+namespace {
+
+std::string UrlEncode(const std::string& str) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : str) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            out += static_cast<char>(c);
+        } else if (c == ' ') {
+            out += '+';
+        } else {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 0x0F];
+        }
+    }
+    return out;
+}
+
+// Size of an ID3v2 tag at the start of the buffer, or 0 if absent / incomplete.
+size_t Id3TagSize(const uint8_t* data, size_t size) {
+    if (size < 10 || std::memcmp(data, "ID3", 3) != 0) {
+        return 0;
+    }
+    uint32_t tag = (static_cast<uint32_t>(data[6] & 0x7F) << 21) |
+                   (static_cast<uint32_t>(data[7] & 0x7F) << 14) |
+                   (static_cast<uint32_t>(data[8] & 0x7F) << 7) |
+                   (static_cast<uint32_t>(data[9] & 0x7F));
+    size_t total = 10 + tag;
+    return total <= size ? total : 0;  // wait for the whole header before skipping
+}
+
+}  // namespace
+
+MusicController::~MusicController() {
+    Stop();
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    TeardownDecoder();
+}
+
+void MusicController::Initialize() {
+    auto& mcp = McpServer::GetInstance();
+
+    mcp.AddTool(
+        "self.music.play",
+        "Play music on the robot. Provide either a direct MP3 `uri` (stream/file URL) or a "
+        "`song` (optionally with `artist`) resolved through the configured music API. Music "
+        "plays exclusively: assistant speech pauses it while the device is listening/speaking.",
+        PropertyList({
+            Property("uri", kPropertyTypeString, std::string("")),
+            Property("song", kPropertyTypeString, std::string("")),
+            Property("artist", kPropertyTypeString, std::string("")),
+        }),
+        [this](const PropertyList& props) -> ToolResult {
+            const auto& uri = props["uri"].value<std::string>();
+            const auto& song = props["song"].value<std::string>();
+            const auto& artist = props["artist"].value<std::string>();
+            bool ok = false;
+            if (!uri.empty()) {
+                ok = PlayUri(uri);
+            } else if (!song.empty()) {
+                ok = PlayNamed(song, artist);
+            } else {
+                return std::unexpected("music.play needs either 'uri' or 'song'");
+            }
+            if (!ok) {
+                return std::unexpected("failed to start music playback");
+            }
+            return true;
+        });
+
+    mcp.AddTool("self.music.stop", "Stop music playback on the robot.", PropertyList(),
+                [this](const PropertyList&) -> ToolResult {
+                    Stop();
+                    return true;
+                });
+
+    mcp.AddTool("self.music.get_state",
+                "Get music player state as JSON: {state, playing, position_ms, source}.",
+                PropertyList(), [this](const PropertyList&) -> ToolResult {
+                    cJSON* root = cJSON_CreateObject();
+                    const State st = state_.load();
+                    const char* name = st == State::kPlaying ? "playing"
+                                       : st == State::kPaused ? "paused"
+                                                              : "idle";
+                    cJSON_AddStringToObject(root, "state", name);
+                    cJSON_AddBoolToObject(root, "playing", st == State::kPlaying);
+                    cJSON_AddNumberToObject(root, "position_ms", position_ms_.load());
+                    cJSON_AddStringToObject(root, "source", current_source_.c_str());
+                    char* json = cJSON_PrintUnformatted(root);
+                    std::string out = json != nullptr ? json : "{}";
+                    if (json != nullptr) {
+                        cJSON_free(json);
+                    }
+                    cJSON_Delete(root);
+                    return out;
+                });
+
+    ESP_LOGI(TAG, "MusicController tools registered");
+}
+
+bool MusicController::PlayUri(const std::string& uri) {
+    if (uri.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(ctrl_mutex_);
+
+    // Stop any current stream and wait for its worker to exit before starting a new one.
+    stop_requested_.store(true);
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+
+    position_ms_.store(0);
+    current_source_ = uri;
+    stop_requested_.store(false);
+    state_.store(State::kPlaying);
+
+    esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
+    cfg.stack_size = 8192;
+    cfg.prio = 5;
+    cfg.thread_name = "music_play";
+    esp_pthread_set_cfg(&cfg);
+
+    worker_ = std::thread([this, uri]() { WorkerLoop(uri); });
+    return true;
+}
+
+bool MusicController::PlayNamed(const std::string& song, const std::string& artist) {
+    Settings settings("music");
+    std::string api_base = settings.GetString("api_base", "");
+    if (api_base.empty()) {
+        ESP_LOGW(TAG, "music.api_base is not configured; cannot resolve '%s'", song.c_str());
+        return false;
+    }
+    std::string url = api_base + "/stream_pcm?song=" + UrlEncode(song);
+    if (!artist.empty()) {
+        url += "&artist=" + UrlEncode(artist);
+    }
+
+    auto network = Board::GetInstance().GetNetwork();
+    auto http = network->CreateHttp(0);
+    http->SetHeader("User-Agent", "PinkieBot/1.0");
+    http->SetHeader("Accept", "application/json");
+    if (auto opened = http->Open("GET", url); !opened) {
+        ESP_LOGE(TAG, "music search: failed to open %s", url.c_str());
+        return false;
+    }
+    auto status = http->GetStatusCode();
+    std::string body = http->ReadAll();
+    http->Close();
+    if (!status || *status != 200) {
+        ESP_LOGE(TAG, "music search: HTTP %d", status ? *status : -1);
+        return false;
+    }
+
+    cJSON* resp = cJSON_Parse(body.c_str());
+    std::string audio_url;
+    if (resp != nullptr) {
+        cJSON* item = cJSON_GetObjectItem(resp, "audio_url");
+        if (cJSON_IsString(item) && item->valuestring != nullptr) {
+            audio_url = item->valuestring;
+        }
+        cJSON_Delete(resp);
+    }
+    if (audio_url.empty()) {
+        ESP_LOGW(TAG, "music search: no audio_url for '%s'", song.c_str());
+        return false;
+    }
+    return PlayUri(audio_url);
+}
+
+void MusicController::Stop() {
+    stop_requested_.store(true);
+    state_.store(State::kIdle);
+    // Wake the worker if it is blocked on a full playback queue / HTTP read by leaving it to
+    // observe the flag; it re-checks stop_requested_ each iteration.
+}
+
+void MusicController::EnsureIdleForMusic() {
+    auto& app = Application::GetInstance();
+    // Silence the microphone pipeline so music does not trigger the wake word / TTS.
+    app.GetAudioService().EnableWakeWordDetection(false);
+}
+
+void MusicController::TeardownDecoder() {
+    std::lock_guard<std::mutex> lock(ctrl_mutex_);
+    if (decoder_ != nullptr) {
+        MP3FreeDecoder(decoder_);
+        decoder_ = nullptr;
+    }
+    if (resampler_ != nullptr) {
+        esp_ae_rate_cvt_close(resampler_);
+        resampler_ = nullptr;
+        resampler_in_rate_ = 0;
+    }
+}
+
+void MusicController::WorkerLoop(const std::string& uri) {
+    EnsureIdleForMusic();
+
+    auto& app = Application::GetInstance();
+    auto& audio_service = app.GetAudioService();
+    auto codec = Board::GetInstance().GetAudioCodec();
+    const int out_rate = codec != nullptr ? codec->output_sample_rate() : 16000;
+
+    decoder_ = MP3InitDecoder();
+    if (decoder_ == nullptr) {
+        ESP_LOGE(TAG, "failed to init MP3 decoder");
+        state_.store(State::kIdle);
+        return;
+    }
+
+    auto network = Board::GetInstance().GetNetwork();
+    auto http = network->CreateHttp(0);
+    http->SetHeader("User-Agent", "PinkieBot/1.0");
+    http->SetHeader("Accept", "*/*");
+    http->SetHeader("Range", "bytes=0-");
+
+    bool opened_ok = false;
+    if (auto opened = http->Open("GET", uri); opened) {
+        opened_ok = true;
+    }
+    int status_value = -1;
+    if (opened_ok) {
+        auto status = http->GetStatusCode();
+        if (status) {
+            status_value = *status;
+        }
+    }
+    if (!opened_ok || (status_value != 200 && status_value != 206)) {
+        ESP_LOGE(TAG, "music stream: open failed (status %d) for %s", status_value, uri.c_str());
+        if (opened_ok) {
+            http->Close();
+        }
+        MP3FreeDecoder(decoder_);
+        decoder_ = nullptr;
+        state_.store(State::kIdle);
+        return;
+    }
+
+    std::vector<uint8_t> buf;
+    buf.reserve(16 * 1024);
+    bool id3_skipped = false;
+    const size_t kHighWater = 64 * 1024;  // stop buffering reads beyond this; decoder drains it
+
+    ESP_LOGI(TAG, "music playback started: %s", uri.c_str());
+
+    while (!stop_requested_.load()) {
+        // Exclusive playback: assistant speech/listening takes priority over music.
+        DeviceState dev_state = app.GetDeviceState();
+        if (dev_state != kDeviceStateIdle) {
+            state_.store(State::kPaused);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+        state_.store(State::kPlaying);
+
+        // Refill the input buffer from HTTP while below the high-water mark and not done.
+        if (buf.size() < kHighWater) {
+            char chunk[4096];
+            auto r = http->Read(chunk, sizeof(chunk));
+            if (!r) {
+                ESP_LOGW(TAG, "music stream read error");
+                break;
+            }
+            size_t n = *r;
+            if (n > 0) {
+                buf.insert(buf.end(), chunk, chunk + n);
+            } else if (buf.empty()) {
+                // Stream exhausted and nothing left to decode.
+                break;
+            }
+        }
+
+        if (!id3_skipped) {
+            size_t id3 = Id3TagSize(buf.data(), buf.size());
+            if (id3 == 0 && buf.size() >= 10) {
+                id3_skipped = true;  // no ID3 header
+            } else if (id3 > 0) {
+                buf.erase(buf.begin(), buf.begin() + id3);
+                id3_skipped = true;
+            }
+        }
+
+        // Decode as many complete frames as the buffer holds.
+        uint8_t* read_ptr = buf.data();
+        int bytes_left = static_cast<int>(buf.size());
+        bool decoded_any = false;
+        int16_t pcm[2304];
+
+        while (!stop_requested_.load() && bytes_left > 0) {
+            int sync = MP3FindSyncWord(read_ptr, bytes_left);
+            if (sync < 0) {
+                bytes_left = 0;  // no sync in the rest; discard and refill
+                break;
+            }
+            read_ptr += sync;
+            bytes_left -= sync;
+
+            int ret = MP3Decode(decoder_, &read_ptr, &bytes_left, pcm, 0);
+            if (ret != ERR_MP3_NONE) {
+                if (bytes_left > 1) {
+                    read_ptr++;
+                    bytes_left--;
+                    continue;
+                }
+                break;
+            }
+
+            MP3FrameInfo info;
+            MP3GetLastFrameInfo(decoder_, &info);
+            if (info.samprate == 0 || info.nChans == 0 || info.outputSamps <= 0) {
+                continue;
+            }
+            decoded_any = true;
+
+            // Downmix to mono.
+            std::vector<int16_t> mono;
+            const int16_t* pcm_mono;
+            int mono_samples;
+            if (info.nChans == 2) {
+                mono_samples = info.outputSamps / 2;
+                mono.resize(mono_samples);
+                for (int i = 0; i < mono_samples; ++i) {
+                    mono[i] = static_cast<int16_t>((pcm[i * 2] + pcm[i * 2 + 1]) / 2);
+                }
+                pcm_mono = mono.data();
+            } else {
+                mono_samples = info.outputSamps;
+                pcm_mono = pcm;
+            }
+
+            // Resample to the codec output rate when it differs, reusing the resampler for the
+            // stream's sample rate.
+            std::vector<int16_t> out;
+            const int16_t* push_pcm = pcm_mono;
+            int push_samples = mono_samples;
+            if (info.samprate != out_rate) {
+                if (resampler_ == nullptr || resampler_in_rate_ != info.samprate) {
+                    if (resampler_ != nullptr) {
+                        esp_ae_rate_cvt_close(resampler_);
+                        resampler_ = nullptr;
+                    }
+                    esp_ae_rate_cvt_cfg_t rc = {};
+                    rc.src_rate = static_cast<uint32_t>(info.samprate);
+                    rc.dest_rate = static_cast<uint32_t>(out_rate);
+                    rc.channel = ESP_AUDIO_MONO;
+                    rc.bits_per_sample = ESP_AUDIO_BIT16;
+                    rc.complexity = 2;
+                    rc.perf_type = ESP_AE_RATE_CVT_PERF_TYPE_SPEED;
+                    if (esp_ae_rate_cvt_open(&rc, &resampler_) != ESP_AUDIO_ERR_OK ||
+                        resampler_ == nullptr) {
+                        ESP_LOGE(TAG, "resampler open failed (%d -> %d)", info.samprate, out_rate);
+                        resampler_ = nullptr;
+                    } else {
+                        resampler_in_rate_ = info.samprate;
+                    }
+                }
+                if (resampler_ != nullptr) {
+                    uint32_t target = 0;
+                    esp_ae_rate_cvt_get_max_out_sample_num(resampler_, mono_samples, &target);
+                    out.resize(target);
+                    uint32_t actual = target;
+                    esp_ae_rate_cvt_process(resampler_, (esp_ae_sample_t)pcm_mono, mono_samples,
+                                            (esp_ae_sample_t)out.data(), &actual);
+                    out.resize(actual);
+                    push_pcm = out.data();
+                    push_samples = static_cast<int>(actual);
+                }
+            }
+
+            int frame_ms = (info.outputSamps * 1000) / (info.samprate * info.nChans);
+            position_ms_.fetch_add(frame_ms > 0 ? frame_ms : 0);
+
+            std::vector<int16_t> to_push(push_pcm, push_pcm + push_samples);
+            // Blocking push gives natural pacing and backpressure against the 2-slot queue.
+            audio_service.PushPcmToPlaybackQueue(std::move(to_push), position_ms_.load(), true);
+        }
+
+        // Keep the undecodable tail (partial frame) for the next refill.
+        if (bytes_left > 0) {
+            std::vector<uint8_t> tail(read_ptr, read_ptr + bytes_left);
+            buf.swap(tail);
+        } else {
+            buf.clear();
+        }
+        if (!decoded_any && buf.size() > kHighWater) {
+            buf.clear();  // avoid unbounded growth on a corrupt stream
+        }
+    }
+
+    http->Close();
+    ESP_LOGI(TAG, "music playback stopped");
+
+    std::lock_guard<std::mutex> lock(ctrl_mutex_);
+    if (decoder_ != nullptr) {
+        MP3FreeDecoder(decoder_);
+        decoder_ = nullptr;
+    }
+    if (resampler_ != nullptr) {
+        esp_ae_rate_cvt_close(resampler_);
+        resampler_ = nullptr;
+        resampler_in_rate_ = 0;
+    }
+
+    state_.store(State::kIdle);
+    // Restore the microphone pipeline once music is done.
+    app.GetAudioService().EnableWakeWordDetection(true);
+}
