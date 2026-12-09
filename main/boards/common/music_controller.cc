@@ -269,6 +269,9 @@ void MusicController::WorkerLoop(const std::string& uri) {
     // Heap-allocated decode target: a 2304-sample int16_t frame would blow the 1536-byte
     // stack-frame budget enforced by -Werror=frame-larger-than in this project.
     std::vector<int16_t> pcm(2304);
+    // Heap-allocated HTTP read buffer: a 4 KB stack array here pushed the WorkerLoop
+    // frame to 4224 bytes and tripped -Werror=frame-larger-than=1536.
+    std::vector<char> chunk(4096);
 
     ESP_LOGI(TAG, "music playback started: %s", uri.c_str());
 
@@ -284,15 +287,14 @@ void MusicController::WorkerLoop(const std::string& uri) {
 
         // Refill the input buffer from HTTP while below the high-water mark and not done.
         if (buf.size() < kHighWater) {
-            char chunk[4096];
-            auto r = http->Read(chunk, sizeof(chunk));
+            auto r = http->Read(chunk.data(), chunk.size());
             if (!r) {
                 ESP_LOGW(TAG, "music stream read error");
                 break;
             }
             size_t n = *r;
             if (n > 0) {
-                buf.insert(buf.end(), chunk, chunk + n);
+                buf.insert(buf.end(), chunk.data(), chunk.data() + n);
             } else if (buf.empty()) {
                 // Stream exhausted and nothing left to decode.
                 break;
