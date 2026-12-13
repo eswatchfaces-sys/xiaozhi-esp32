@@ -262,42 +262,63 @@ void MusicController::WorkerLoop(const std::string& uri) {
         return;
     }
 
+    // Heap buffers reused across the whole stream. Keeping them heap-allocated satisfies
+    // -Werror=frame-larger-than=1536 AND avoids per-frame new/delete, which was a source of
+    // stutter. `acc` accumulates PCM so we push ~150 ms per task instead of one tiny frame.
     std::vector<uint8_t> buf;
-    buf.reserve(16 * 1024);
+    buf.reserve(96 * 1024);
     bool id3_skipped = false;
-    const size_t kHighWater = 64 * 1024;  // stop buffering reads beyond this; decoder drains it
-    // Heap-allocated decode target: a 2304-sample int16_t frame would blow the 1536-byte
-    // stack-frame budget enforced by -Werror=frame-larger-than in this project.
+    const size_t kPrefill = 32 * 1024;   // pull this much before decoding to ride out TLS jitter
+    const size_t kHighWater = 96 * 1024; // cap buffered network bytes
     std::vector<int16_t> pcm(2304);
-    // Heap-allocated HTTP read buffer: a 4 KB stack array here pushed the WorkerLoop
-    // frame to 4224 bytes and tripped -Werror=frame-larger-than=1536.
     std::vector<char> chunk(4096);
+    std::vector<int16_t> mono;
+    mono.reserve(2304);
+    std::vector<int16_t> out;
+    out.reserve(4096);
+    std::vector<int16_t> acc;
+    const int chunk_samples = (out_rate * 150) / 1000;  // ~150 ms of mono samples per task
+    acc.reserve(chunk_samples * 2);
 
     ESP_LOGI(TAG, "music playback started: %s", uri.c_str());
 
+    // Prefill: buffer a chunk of the stream before decoding so a slow/TLS link does not
+    // immediately underrun the 2-slot playback queue.
+    while (!stop_requested_.load() && buf.size() < kPrefill) {
+        auto r = http->Read(chunk.data(), chunk.size());
+        if (!r) break;
+        size_t n = *r;
+        if (n == 0) break;  // stream ended before prefill completed
+        buf.insert(buf.end(), chunk.data(), chunk.data() + n);
+    }
+
     while (!stop_requested_.load()) {
-        // Exclusive playback: assistant speech/listening takes priority over music.
+        // Pause ONLY while the assistant is actively speaking (it owns the speaker). In
+        // idle/listening the speaker is free, so music keeps flowing. Gating on != Idle was
+        // the bug: the device lives in listening and never returns to idle, starving the PCM.
         DeviceState dev_state = app.GetDeviceState();
-        if (dev_state != kDeviceStateIdle) {
+        if (dev_state == kDeviceStateSpeaking) {
             state_.store(State::kPaused);
-            vTaskDelay(pdMS_TO_TICKS(50));
+            vTaskDelay(pdMS_TO_TICKS(80));
             continue;
         }
         state_.store(State::kPlaying);
 
-        // Refill the input buffer from HTTP while below the high-water mark and not done.
+        // Top up the input buffer from HTTP while below the high-water mark.
         if (buf.size() < kHighWater) {
             auto r = http->Read(chunk.data(), chunk.size());
             if (!r) {
-                ESP_LOGW(TAG, "music stream read error");
-                break;
-            }
-            size_t n = *r;
-            if (n > 0) {
-                buf.insert(buf.end(), chunk.data(), chunk.data() + n);
-            } else if (buf.empty()) {
-                // Stream exhausted and nothing left to decode.
-                break;
+                if (buf.empty()) {
+                    ESP_LOGW(TAG, "music stream read error");
+                    break;
+                }
+            } else {
+                size_t n = *r;
+                if (n > 0) {
+                    buf.insert(buf.end(), chunk.data(), chunk.data() + n);
+                } else if (buf.empty()) {
+                    break;  // stream exhausted and nothing left to decode
+                }
             }
         }
 
@@ -311,7 +332,7 @@ void MusicController::WorkerLoop(const std::string& uri) {
             }
         }
 
-        // Decode as many complete frames as the buffer holds.
+        // Decode as many complete frames as the buffer holds, appending to `acc`.
         uint8_t* read_ptr = buf.data();
         int bytes_left = static_cast<int>(buf.size());
         bool decoded_any = false;
@@ -342,8 +363,7 @@ void MusicController::WorkerLoop(const std::string& uri) {
             }
             decoded_any = true;
 
-            // Downmix to mono.
-            std::vector<int16_t> mono;
+            // Downmix to mono (reuse `mono`).
             const int16_t* pcm_mono;
             int mono_samples;
             if (info.nChans == 2) {
@@ -358,9 +378,7 @@ void MusicController::WorkerLoop(const std::string& uri) {
                 pcm_mono = pcm.data();
             }
 
-            // Resample to the codec output rate when it differs, reusing the resampler for the
-            // stream's sample rate.
-            std::vector<int16_t> out;
+            // Resample to the codec output rate when it differs (reuse `out`).
             const int16_t* push_pcm = pcm_mono;
             int push_samples = mono_samples;
             if (info.samprate != out_rate) {
@@ -376,12 +394,10 @@ void MusicController::WorkerLoop(const std::string& uri) {
                     rc.bits_per_sample = ESP_AUDIO_BIT16;
                     rc.complexity = 2;
                     rc.perf_type = ESP_AE_RATE_CVT_PERF_TYPE_SPEED;
-                    // Match the proven pattern in audio_service.cc: check the handle, not the
-                    // return enum (esp_ae_rate_cvt's success constant is not a stable public name).
+                    // Check the handle, not the return enum (see audio_service.cc).
                     esp_ae_rate_cvt_open(&rc, &resampler_);
                     if (resampler_ == nullptr) {
                         ESP_LOGE(TAG, "resampler open failed (%d -> %d)", info.samprate, out_rate);
-                        resampler_ = nullptr;
                     } else {
                         resampler_in_rate_ = info.samprate;
                     }
@@ -393,7 +409,6 @@ void MusicController::WorkerLoop(const std::string& uri) {
                     uint32_t actual = target;
                     esp_ae_rate_cvt_process(resampler_, (esp_ae_sample_t)pcm_mono, mono_samples,
                                             (esp_ae_sample_t)out.data(), &actual);
-                    out.resize(actual);
                     push_pcm = out.data();
                     push_samples = static_cast<int>(actual);
                 }
@@ -402,9 +417,12 @@ void MusicController::WorkerLoop(const std::string& uri) {
             int frame_ms = (info.outputSamps * 1000) / (info.samprate * info.nChans);
             position_ms_.fetch_add(frame_ms > 0 ? frame_ms : 0);
 
-            std::vector<int16_t> to_push(push_pcm, push_pcm + push_samples);
-            // Blocking push gives natural pacing and backpressure against the 2-slot queue.
-            audio_service.PushPcmToPlaybackQueue(std::move(to_push), position_ms_.load(), true);
+            acc.insert(acc.end(), push_pcm, push_pcm + push_samples);
+            if (static_cast<int>(acc.size()) >= chunk_samples) {
+                std::vector<int16_t> task(acc.begin(), acc.end());
+                acc.clear();
+                audio_service.PushPcmToPlaybackQueue(std::move(task), position_ms_.load(), true);
+            }
         }
 
         // Keep the undecodable tail (partial frame) for the next refill.
@@ -417,6 +435,13 @@ void MusicController::WorkerLoop(const std::string& uri) {
         if (!decoded_any && buf.size() > kHighWater) {
             buf.clear();  // avoid unbounded growth on a corrupt stream
         }
+    }
+
+    // Flush any PCM accumulated below the chunk threshold so the tail still plays.
+    if (!acc.empty() && !stop_requested_.load()) {
+        std::vector<int16_t> task(acc.begin(), acc.end());
+        acc.clear();
+        audio_service.PushPcmToPlaybackQueue(std::move(task), position_ms_.load(), true);
     }
 
     http->Close();
