@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <string_view>
 
 #include <cJSON.h>
 #include <esp_log.h>
@@ -51,6 +52,90 @@ size_t Id3TagSize(const uint8_t* data, size_t size) {
     return total <= size ? total : 0;  // wait for the whole header before skipping
 }
 
+// Lowercase ASCII and drop separators so station names match regardless of spacing/case.
+// Cyrillic bytes are kept verbatim (ASR/TTS output is already lowercase in practice).
+std::string Normalize(std::string_view in) {
+    std::string out;
+    out.reserve(in.size());
+    for (unsigned char c : in) {
+        if (c == ' ' || c == '\t' || c == '-' || c == '_' || c == '.' || c == ',' || c == '!') {
+            continue;
+        }
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<unsigned char>(c + 32);
+        }
+        out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+// Device-owned station table. The voice agent only supplies a NAME; the firmware maps it to a
+// known-good direct MP3 stream. This is deliberate: the model reliably lists station names from
+// the knowledge base but HALLUCINATES stream URLs (e.g. a dead stream.zeno.fm link), which caused
+// both "music does not play" and (with no HTTP timeout) a multi-minute freeze in `speaking`.
+// Every URL below was verified to return `200` + `audio/mpeg` as a direct (non-redirecting) stream.
+struct Station {
+    const char* url;
+    std::vector<std::string> aliases;  // normalized (no spaces, lowercase)
+};
+
+const std::vector<Station>& Stations() {
+    static const std::vector<Station> kStations = {
+        {"https://icast.connectmedia.hu/5001/live.mp3", {"ретро", "retro", "retroradio"}},
+        {"https://media-ssl.musicradio.com/Heart80sMP3", {"харт", "heart80s", "heart", "харт80s"}},
+        {"http://100radio-80.ice.infomaniak.ch/100radio-80-128.mp3",
+         {"стопроцентов", "процентов", "процент", "100процентов", "100percent", "сто"}},
+        {"https://cast1.torontocast.com:4610/stream",
+         {"классикрок", "классик", "рок", "classicrock", "classicrock"}},
+        {"http://c2.auracast.net:8048/stream",
+         {"тысячахитов", "хитов", "тысяча", "1000hits", "хит"}},
+        {"https://ice1.somafm.com/groovesalad-128-mp3",
+         {"спокойно", "спокойн", "лаунж", "groovesalad", "chill", "chillout"}},
+        {"http://17573.live.streamtheworld.com:3690/977_80_SC", {"977"}},
+        {"https://s1-webradio.oldie-antenne.de/oldie-antenne", {"олди", "oldie", "oldieantenne"}},
+    };
+    return kStations;
+}
+
+// Resolve a station name to its URL by normalized substring match. Empty if unknown.
+std::string ResolveStationUrl(const std::string& name) {
+    const std::string q = Normalize(name);
+    if (q.empty()) {
+        return {};
+    }
+    for (const auto& st : Stations()) {
+        for (const auto& a : st.aliases) {
+            if (q.find(a) != std::string::npos) {
+                return st.url;
+            }
+        }
+    }
+    return {};
+}
+
+// Only honor a raw `uri` if its host is one we know serves a direct MP3 stream. This prevents a
+// fabricated URL from reaching http->Open() (and hanging / failing) when the model misbehaves.
+bool HostAllowed(const std::string& url) {
+    static const char* kHosts[] = {
+        "icast.connectmedia.hu", "media-ssl.musicradio.com", "100radio-80.ice.infomaniak.ch",
+        "cast1.torontocast.com", "c2.auracast.net", "ice1.somafm.com",
+        "17573.live.streamtheworld.com", "s1-webradio.oldie-antenne.de",
+        "bigrradio.cdnstream1.com", "hydra.cdnstream.com", "regiocast.streamabc.net",
+        "cast1.torontocast.com",
+    };
+    for (const char* h : kHosts) {
+        if (url.find(h) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Bounded HTTP time. Streaming radio delivers data continuously, so a generous read timeout still
+// fails a dead/unreachable host quickly instead of blocking for minutes (the old freeze).
+constexpr int kStreamTimeoutMs = 12000;
+constexpr int kSearchTimeoutMs = 8000;
+
 }  // namespace
 
 MusicController::~MusicController() {
@@ -66,9 +151,11 @@ void MusicController::Initialize() {
 
     mcp.AddTool(
         "self.music.play",
-        "Play music on the robot. Provide either a direct MP3 `uri` (stream/file URL) or a "
-        "`song` (optionally with `artist`) resolved through the configured music API. Music "
-        "plays exclusively: assistant speech pauses it while the device is listening/speaking.",
+        "Play a radio/music station on the robot. Pass `song` = the station NAME the user asked "
+        "for (known stations: ретро, харт/heart, сто процентов, классик рок, тысяча хитов, "
+        "спокойно, 977, олди). The device maps the name to a working stream ITSELF — do NOT invent "
+        "or pass a stream URL. Only set `uri` for an exact direct MP3/stream URL the user dictated. "
+        "Music plays exclusively: assistant speech pauses it while the device is listening/speaking.",
         PropertyList({
             Property("uri", kPropertyTypeString, std::string("")),
             Property("song", kPropertyTypeString, std::string("")),
@@ -78,15 +165,30 @@ void MusicController::Initialize() {
             const auto& uri = props["uri"].value<std::string>();
             const auto& song = props["song"].value<std::string>();
             const auto& artist = props["artist"].value<std::string>();
-            bool ok = false;
-            if (!uri.empty()) {
-                ok = PlayUri(uri);
-            } else if (!song.empty()) {
-                ok = PlayNamed(song, artist);
-            } else {
-                return std::unexpected("music.play needs either 'uri' or 'song'");
+
+            // Prefer resolving a station by name (device-owned table). Fall back to a raw uri only
+            // when it is an allowed host, so a hallucinated URL is never handed to http->Open().
+            std::string url = ResolveStationUrl(song);
+            if (url.empty()) {
+                url = ResolveStationUrl(uri);
             }
-            if (!ok) {
+            if (url.empty() && HostAllowed(uri)) {
+                url = uri;
+            }
+            if (url.empty()) {
+                if (!song.empty()) {
+                    // Unknown name: last resort is a configured external search API (usually off).
+                    if (PlayNamed(song, artist)) {
+                        return true;
+                    }
+                    return std::unexpected(
+                        "station not in built-in list (try: ретро, харт, сто процентов, классик "
+                        "рок, тысяча хитов, спокойно, 977, олди)");
+                }
+                return std::unexpected(
+                    "music.play needs a known station name in `song`, or an allowed direct MP3 `uri`");
+            }
+            if (!PlayUri(url)) {
                 return std::unexpected("failed to start music playback");
             }
             return true;
@@ -163,6 +265,7 @@ bool MusicController::PlayNamed(const std::string& song, const std::string& arti
 
     auto network = Board::GetInstance().GetNetwork();
     auto http = network->CreateHttp(0);
+    http->SetTimeout(kSearchTimeoutMs);
     http->SetHeader("User-Agent", "PinkieBot/1.0");
     http->SetHeader("Accept", "application/json");
     if (auto opened = http->Open("GET", url); !opened) {
@@ -236,6 +339,7 @@ void MusicController::WorkerLoop(const std::string& uri) {
 
     auto network = Board::GetInstance().GetNetwork();
     auto http = network->CreateHttp(0);
+    http->SetTimeout(kStreamTimeoutMs);
     http->SetHeader("User-Agent", "PinkieBot/1.0");
     http->SetHeader("Accept", "*/*");
     http->SetHeader("Range", "bytes=0-");
